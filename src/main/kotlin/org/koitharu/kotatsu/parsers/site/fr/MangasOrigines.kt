@@ -249,8 +249,10 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 				.mapNotNullTo(LinkedHashSet()) { name -> name.trim().takeIf { it.length > 1 } },
 			publicUrl = "/manga/$slug/".toAbsoluteUrl(domain),
 			rating = if (rating > 0) (rating / 5.0).toFloat().coerceIn(0f, 1f) else manga.rating,
-			coverUrl = manga.coverUrl ?: cover,
-			largeCoverUrl = cover,
+			// Always take the fresh cover: entries saved from the old mangas-origines.fr site still
+			// point at its dead image urls (404). The fiche gives w960; lists use the w360 size.
+			coverUrl = cover?.replace("/w960.", "/w360.") ?: manga.coverUrl,
+			largeCoverUrl = cover ?: manga.largeCoverUrl,
 			tags = tags.ifEmpty { manga.tags },
 			state = parseStatus(json.getStringOrNull("statut")) ?: manga.state,
 			authors = buildSet {
