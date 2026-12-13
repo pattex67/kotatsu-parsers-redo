@@ -35,7 +35,7 @@ import java.util.TimeZone
 internal class RimuScans(context: MangaLoaderContext) :
 	SinglePageMangaParser(context, MangaParserSource.RIMUSCANS) {
 
-	override val configKeyDomain = ConfigKey.Domain("rimuscan.fr")
+	override val configKeyDomain = ConfigKey.Domain("rimucomics.com")
 
 	override val availableSortOrders: Set<SortOrder> = EnumSet.of(
 		SortOrder.UPDATED,
