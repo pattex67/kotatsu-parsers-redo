@@ -10,9 +10,9 @@ import org.koitharu.kotatsu.parsers.model.MangaParserSource
 import org.koitharu.kotatsu.parsers.site.madara.MadaraParser
 import org.koitharu.kotatsu.parsers.util.*
 
-@MangaSourceParser("MANGASORIGINES", "MangasOrigines.fr", "fr")
+@MangaSourceParser("MANGASORIGINES", "MangasOrigines", "fr")
 internal class MangasOrigines(context: MangaLoaderContext) :
-	MadaraParser(context, MangaParserSource.MANGASORIGINES, "mangas-origines.fr") {
+	MadaraParser(context, MangaParserSource.MANGASORIGINES, "mangaskai.com") {
 	override val datePattern = "dd/MM/yyyy"
 	override val tagPrefix = "manga-genres/"
 	override val listUrl = "oeuvre/"
