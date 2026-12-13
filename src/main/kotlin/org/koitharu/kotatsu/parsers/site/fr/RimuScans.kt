@@ -193,16 +193,12 @@ internal class RimuScans(context: MangaLoaderContext) :
 		val detail = objects.firstOrNull { it.optString("slug") == slug }
 			?: objects.maxByOrNull { it.optJSONArray("chapters")?.length() ?: 0 }
 
-		// Chapters: the embedded RSC array now replaces the most recent entries with
-		// back-reference strings, so it is incomplete. Prefer the JSON-LD hasPart list
-		// (complete + clean), dropping premium/unpublished chapters detected in the RSC
-		// payload; fall back to the RSC array only if the JSON-LD is missing.
-		val excluded = collectExcludedChapterNumbers(blob)
-		val chapters = parseChaptersFromLd(ld, slug, excluded).ifEmpty {
-			val nested = detail?.optJSONArray("chapters")
-			val standalone = findLargestChaptersArray(blob)
-			val chaptersArray = listOfNotNull(nested, standalone).maxByOrNull { it.length() }
-			chaptersArray?.let { parseChapters(it, slug) }.orEmpty()
+		// Chapters: the RSC payload carries the complete list, split over several
+		// "chapters":[..] arrays (the full one replaces the latest entries with "$.." string
+		// back-references to a short "latest" array), so merge every array. The JSON-LD
+		// hasPart list only holds the 10 most recent chapters: use it as a last resort.
+		val chapters = parseChapters(collectChapterObjects(blob), slug).ifEmpty {
+			parseChaptersFromLd(ld, slug, collectExcludedChapterNumbers(blob))
 		}
 
 		// Synopsis: read from the JSON-LD first (the full manga object is no longer
@@ -393,22 +389,52 @@ internal class RimuScans(context: MangaLoaderContext) :
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
 
-		// The reader renders each page as <img src="/uploads/mangas/{slug}/chapters/{n}/NNN.webp?v=...">.
-		// The credits page lives under /uploads/credits/ and is excluded by the selector.
+		// Only the first page is rendered as an <img>; the full list lives in the RSC payload
+		// as "images":[{"order":1,"url":"/uploads/mangas/{slug}/chapters/{n}/NNN.jpg?v=.."},..]
+		// on the current chapter object (the other chapters carry an empty array).
+		val fromPayload = findLargestImagesArray(decodePayload(doc))
+			.sortedBy { it.optInt("order", Int.MAX_VALUE) }
+			.mapNotNull { it.getStringOrNull("url")?.trim()?.takeIf(String::isNotEmpty) }
+
+		val sources = fromPayload.ifEmpty {
+			doc.select("img[src*=/uploads/mangas/][src*=/chapters/]")
+				.mapNotNull { it.attr("src").trim().takeIf(String::isNotEmpty) }
+		}
+
 		// Pages are served through the Next.js image optimizer so they arrive as WebP: this
 		// dodges buggy hardware JPEG decoders (e.g. MediaTek libjpeg-alpha) and cuts bandwidth.
-		return doc.select("img[src*=/uploads/mangas/][src*=/chapters/]")
-			.mapNotNull { it.attr("src").trim().takeIf(String::isNotEmpty) }
-			.distinct()
-			.map { src ->
-				val optimized = optimizedImageUrl(src, PAGE_WIDTH)
-				MangaPage(
-					id = generateUid(optimized),
-					url = optimized,
-					preview = null,
-					source = chapter.source,
-				)
+		return sources.distinct().map { src ->
+			val optimized = optimizedImageUrl(src, PAGE_WIDTH)
+			MangaPage(
+				id = generateUid(optimized),
+				url = optimized,
+				preview = null,
+				source = chapter.source,
+			)
+		}
+	}
+
+	private fun findLargestImagesArray(blob: String): List<JSONObject> {
+		val marker = "\"images\":["
+		var best: List<JSONObject> = emptyList()
+		var idx = 0
+		while (true) {
+			val at = blob.indexOf(marker, idx)
+			if (at == -1) break
+			val arrStart = at + marker.length - 1
+			idx = at + marker.length
+			val arrStr = extractJsonArrayString(blob, arrStart) ?: continue
+			idx = arrStart + arrStr.length
+			if (arrStr.length <= 2) continue
+			try {
+				val arr = JSONArray(arrStr)
+				val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+				if (items.size > best.size) best = items
+			} catch (_: Exception) {
+				// ignore malformed
 			}
+		}
+		return best
 	}
 
 	/**
@@ -558,29 +584,34 @@ internal class RimuScans(context: MangaLoaderContext) :
 		return result
 	}
 
-	/** Finds the longest `"chapters":[...]` array anywhere in the decoded payload. */
-	private fun findLargestChaptersArray(blob: String): JSONArray? {
+	/** Merges the chapter objects of every `"chapters":[...]` array of the decoded payload. */
+	private fun collectChapterObjects(blob: String): JSONArray {
 		val marker = "\"chapters\":["
-		var best: JSONArray? = null
+		val result = JSONArray()
+		val seen = HashSet<String>()
 		var searchIdx = 0
 		while (true) {
 			val at = blob.indexOf(marker, searchIdx)
 			if (at == -1) break
 			val arrStart = at + marker.length - 1 // position of '['
-			val arrStr = extractJsonArrayString(blob, arrStart)
-			if (arrStr != null) {
-				try {
-					val arr = JSONArray(arrStr)
-					if (best == null || arr.length() > best.length()) best = arr
-				} catch (_: Exception) {
-					// ignore malformed
+			searchIdx = at + marker.length
+			val arrStr = extractJsonArrayString(blob, arrStart) ?: continue
+			searchIdx = arrStart + arrStr.length
+			try {
+				val arr = JSONArray(arrStr)
+				for (i in 0 until arr.length()) {
+					// String entries are RSC back-references to objects of another array.
+					val obj = arr.optJSONObject(i) ?: continue
+					if (!obj.has("number")) continue
+					if (seen.add(obj.optString("id").ifEmpty { obj.get("number").toString() })) {
+						result.put(obj)
+					}
 				}
-				searchIdx = arrStart + arrStr.length
-			} else {
-				searchIdx = at + marker.length
+			} catch (_: Exception) {
+				// ignore malformed
 			}
 		}
-		return best
+		return result
 	}
 
 	private fun decodePayload(doc: Document): String {
