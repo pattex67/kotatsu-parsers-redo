@@ -75,7 +75,13 @@ internal class HentaiOrigines(context: MangaLoaderContext) :
 		)
 		return root.select(selectPage).flatMap { div ->
 			div.selectOrThrow("img").map { img ->
-				val url = img.attr("src").trim().toRelativeUrl(domain)
+				// Les images sont chargées en différé : l'URL est dans data-src (avec un espace au début),
+				// et l'attribut src n'existe pas dans le HTML renvoyé par le serveur.
+				val raw = listOf("data-src", "data-lazy-src", "data-original", "src")
+					.map { img.attr(it).trim() }
+					.firstOrNull { it.isNotEmpty() && !it.startsWith("data:") }
+					?: throw ParseException("Image URL not found", fullUrl)
+				val url = raw.toRelativeUrl(domain)
 				MangaPage(
 					id = generateUid(url),
 					url = url,

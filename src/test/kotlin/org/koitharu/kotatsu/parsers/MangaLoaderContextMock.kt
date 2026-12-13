@@ -8,6 +8,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.koitharu.kotatsu.parsers.bitmap.Bitmap
 import org.koitharu.kotatsu.parsers.config.MangaSourceConfig
+import org.koitharu.kotatsu.parsers.core.ParsersBundleImpl
 import org.koitharu.kotatsu.parsers.model.MangaSource
 import org.koitharu.kotatsu.parsers.network.UserAgents
 import org.koitharu.kotatsu.parsers.util.await
@@ -25,6 +26,9 @@ import javax.net.ssl.X509TrustManager
 internal object MangaLoaderContextMock : MangaLoaderContext() {
 
 	override val cookieJar = InMemoryCookieJar()
+
+	override val parsers: ParsersBundle
+		get() = ParsersBundleImpl
 
 	override val httpClient: OkHttpClient = OkHttpClient.Builder()
 		.cookieJar(cookieJar)
@@ -44,6 +48,9 @@ internal object MangaLoaderContextMock : MangaLoaderContext() {
 	override suspend fun evaluateJs(script: String): String? = evaluateJs("", script, 10000L)
 
 	override suspend fun evaluateJs(baseUrl: String, script: String, timeout: Long): String? {
+		if (EmulatorWebView.isEnabled && baseUrl.isNotEmpty()) {
+			return EmulatorWebView.evaluate(baseUrl, script, timeout)
+		}
 		return QuackContext.create().use {
 			it.evaluate(script)?.toString()
 		}
@@ -51,6 +58,10 @@ internal object MangaLoaderContextMock : MangaLoaderContext() {
 
 	override fun getConfig(source: MangaSource): MangaSourceConfig {
 		return SourceConfigMock()
+	}
+
+	override fun requestCloudflareVerification(parser: MangaParser, url: String): Nothing {
+		throw CloudFlareProtectedException(url = url, headers = parser.getRequestHeaders())
 	}
 
 	override fun getDefaultUserAgent(): String = UserAgents.FIREFOX_MOBILE
