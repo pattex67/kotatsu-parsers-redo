@@ -2,6 +2,8 @@ package org.koitharu.kotatsu.parsers.site.fr
 
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.Interceptor
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
@@ -70,6 +72,8 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 		// or opening the filter sheet does not download it again each time.
 		private const val CATALOGUE_TTL_MS = 2 * 60 * 1000L
 
+		private const val LEGACY_UPLOADS_PATH = "/wp-content/uploads/"
+
 		// Indices of the positional arrays in the "s" list of /wp/oeuvres.
 		private const val F_TITLE = 1
 		private const val F_SLUG = 2
@@ -82,6 +86,24 @@ internal class MangasOrigines(context: MangaLoaderContext) :
 		private const val F_FINISHED = 10
 		private const val F_UPDATED = 12
 		private const val F_ALT_TITLES = 13
+	}
+
+	/**
+	 * Library entries saved from the old mangas-origines.fr site keep its cover urls
+	 * (`https://mangas-origines.fr/wp-content/uploads/2026/04/cover-193x278.webp`), which now 404.
+	 * The new site still serves those uploads under `/i/w/`, so redirect them there.
+	 */
+	override fun intercept(chain: Interceptor.Chain): Response {
+		val request = chain.request()
+		val path = request.url.encodedPath
+		val index = path.indexOf(LEGACY_UPLOADS_PATH)
+		if (index == -1) return chain.proceed(request)
+		val newUrl = request.url.newBuilder()
+			.scheme("https")
+			.host(domain)
+			.encodedPath("/i/w/" + path.substring(index + LEGACY_UPLOADS_PATH.length))
+			.build()
+		return chain.proceed(request.newBuilder().url(newUrl).build())
 	}
 
 	private class CatalogueEntry(
