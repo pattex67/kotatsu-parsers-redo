@@ -6,7 +6,7 @@ import org.jsoup.nodes.Document
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
-import org.koitharu.kotatsu.parsers.core.SinglePageMangaParser
+import org.koitharu.kotatsu.parsers.core.PagedMangaParser
 import org.koitharu.kotatsu.parsers.model.ContentRating
 import org.koitharu.kotatsu.parsers.model.ContentType
 import org.koitharu.kotatsu.parsers.model.Manga
@@ -22,9 +22,13 @@ import org.koitharu.kotatsu.parsers.model.RATING_UNKNOWN
 import org.koitharu.kotatsu.parsers.model.SortOrder
 import org.koitharu.kotatsu.parsers.util.generateUid
 import org.koitharu.kotatsu.parsers.util.json.getStringOrNull
+import org.koitharu.kotatsu.parsers.util.json.mapJSONNotNull
+import org.koitharu.kotatsu.parsers.util.nullIfEmpty
 import org.koitharu.kotatsu.parsers.util.parseHtml
+import org.koitharu.kotatsu.parsers.util.parseJson
 import org.koitharu.kotatsu.parsers.util.parseSafe
 import org.koitharu.kotatsu.parsers.util.toAbsoluteUrl
+import org.koitharu.kotatsu.parsers.util.urlBuilder
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.EnumSet
@@ -33,14 +37,17 @@ import java.util.TimeZone
 
 @MangaSourceParser("RIMUSCANS", "RimuScans", "fr")
 internal class RimuScans(context: MangaLoaderContext) :
-	SinglePageMangaParser(context, MangaParserSource.RIMUSCANS) {
+	PagedMangaParser(context, MangaParserSource.RIMUSCANS, pageSize = 24) {
 
 	override val configKeyDomain = ConfigKey.Domain("rimucomics.com")
 
+	// The site's own default sort, "updated", is left out: it orders by a timestamp the site rewrites
+	// all the time (unrelated to chapter releases), so its pages overlap and skip titles.
 	override val availableSortOrders: Set<SortOrder> = EnumSet.of(
-		SortOrder.UPDATED,
-		SortOrder.ALPHABETICAL,
 		SortOrder.POPULARITY,
+		SortOrder.NEWEST,
+		SortOrder.ALPHABETICAL,
+		SortOrder.RATING,
 	)
 
 	override val filterCapabilities: MangaListFilterCapabilities = MangaListFilterCapabilities(
@@ -48,13 +55,14 @@ internal class RimuScans(context: MangaLoaderContext) :
 		isSearchWithFiltersSupported = true,
 		isMultipleTagsSupported = true,
 		isAuthorSearchSupported = true,
-		isTagsExclusionSupported = true,
 	)
 
 	private companion object {
 		// Widths accepted by the site's Next.js image optimizer (defaults include 640 and 1080).
 		private const val COVER_WIDTH = 640
 		private const val PAGE_WIDTH = 1080
+
+		private val SUGGESTIVE_GENRES = setOf("Ecchi", "Mature", "Torride")
 	}
 
 	private val isoDateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.FRENCH).apply {
@@ -64,198 +72,136 @@ internal class RimuScans(context: MangaLoaderContext) :
 	private val nextFPushRegex =
 		Regex("""self\.__next_f\.push\(\s*\[\s*1\s*,\s*"(.*)"\s*]\s*\)""", RegexOption.DOT_MATCHES_ALL)
 
-	private data class MangaCache(
-		val manga: Manga,
-		val type: ContentType,
-		val views: Int,
-		val latestChapterDate: Long,
-	)
-
-	// The whole catalogue is embedded in the homepage Next.js payload as a map
-	// "series":{ "<slug>": {..}, .. }. Fetched fresh on every list load so a
-	// pull-to-refresh surfaces newly added titles.
-	private suspend fun loadCatalogue(): List<MangaCache> {
-		val doc = webClient.httpGet("https://$domain/").parseHtml()
-		return extractSeriesList(decodePayload(doc)).map { parseMangaFromJson(it) }
+	override suspend fun getFilterOptions(): MangaListFilterOptions {
+		// The catalogue API returns the genre counts of the whole catalogue in `facets`.
+		val genres = webClient.httpGet(
+			urlBuilder().addPathSegments("api/series").addQueryParameter("limit", "1").build(),
+		).parseJson().optJSONObject("facets")?.optJSONObject("genres")
+		val tags = genres?.keys()?.asSequence().orEmpty()
+			.filter { it.isNotBlank() }
+			.map { MangaTag(key = it, title = it.trim(), source = source) }
+			.sortedBy { it.title.lowercase(sourceLocale) }
+			.toCollection(LinkedHashSet())
+		return MangaListFilterOptions(
+			availableTags = tags,
+			availableStates = EnumSet.of(
+				MangaState.ONGOING,
+				MangaState.FINISHED,
+				MangaState.PAUSED,
+			),
+			availableContentTypes = EnumSet.of(
+				ContentType.MANGA,
+				ContentType.MANHWA,
+			),
+		)
 	}
 
-	override suspend fun getFilterOptions() = MangaListFilterOptions(
-		availableTags = loadCatalogue().flatMapTo(LinkedHashSet()) { it.manga.tags },
-		availableStates = EnumSet.of(
-			MangaState.ONGOING,
-			MangaState.FINISHED,
-			MangaState.PAUSED,
-		),
-		availableContentTypes = EnumSet.of(
-			ContentType.MANGA,
-			ContentType.MANHWA,
-			ContentType.MANHUA,
-		),
-	)
-
-	override suspend fun getList(order: SortOrder, filter: MangaListFilter): List<Manga> {
-		var list = loadCatalogue()
-
-		if (!filter.query.isNullOrEmpty()) {
-			val query = filter.query.lowercase(sourceLocale)
-			list = list.filter {
-				it.manga.title.lowercase(sourceLocale).contains(query) ||
-					it.manga.altTitles.any { alt -> alt.lowercase(sourceLocale).contains(query) }
+	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
+		val url = urlBuilder().addPathSegments("api/series").apply {
+			// The site search matches titles, alternative titles and authors.
+			(filter.query ?: filter.author)?.trim()?.nullIfEmpty()?.let {
+				addQueryParameter("search", it)
 			}
-		}
-		if (!filter.author.isNullOrEmpty()) {
-			val author = filter.author.lowercase(sourceLocale)
-			list = list.filter { c -> c.manga.authors.any { it.lowercase(sourceLocale).contains(author) } }
-		}
-		if (filter.states.isNotEmpty()) {
-			list = list.filter { filter.states.contains(it.manga.state) }
-		}
-		if (filter.types.isNotEmpty()) {
-			list = list.filter { filter.types.contains(it.type) }
-		}
-		if (filter.tags.isNotEmpty()) {
-			list = list.filter { it.manga.tags.containsAll(filter.tags) }
-		}
-		if (filter.tagsExclude.isNotEmpty()) {
-			list = list.filter { c -> c.manga.tags.none { filter.tagsExclude.contains(it) } }
-		}
-
-		val sorted = when (order) {
-			SortOrder.UPDATED -> list.sortedByDescending { it.latestChapterDate }
-			SortOrder.UPDATED_ASC -> list.sortedBy { it.latestChapterDate }
-			SortOrder.ALPHABETICAL -> list.sortedBy { it.manga.title.lowercase() }
-			SortOrder.ALPHABETICAL_DESC -> list.sortedByDescending { it.manga.title.lowercase() }
-			SortOrder.POPULARITY -> list.sortedByDescending { it.views }
-			SortOrder.POPULARITY_ASC -> list.sortedBy { it.views }
-			else -> list
-		}
-		return sorted.map { it.manga }
+			if (filter.tags.isNotEmpty()) {
+				// Genre names are matched exactly (case-sensitive); several genres are ANDed.
+				addQueryParameter("genres", filter.tags.joinToString(",") { it.key })
+			}
+			filter.types.mapNotNull {
+				when (it) {
+					ContentType.MANHWA -> "webtoon"
+					ContentType.MANGA -> "manga"
+					else -> null
+				}
+			}.takeIf { it.isNotEmpty() }?.let { addQueryParameter("types", it.joinToString(",")) }
+			filter.states.mapNotNull {
+				when (it) {
+					MangaState.ONGOING -> "ongoing"
+					MangaState.FINISHED -> "completed"
+					MangaState.PAUSED -> "hiatus"
+					else -> null
+				}
+			}.takeIf { it.isNotEmpty() }?.let { addQueryParameter("status", it.joinToString(",")) }
+			val sort = when (order) {
+				SortOrder.NEWEST -> "new"
+				SortOrder.ALPHABETICAL -> "az"
+				SortOrder.RATING -> "rating"
+				else -> "popular"
+			}
+			addQueryParameter("sort", sort)
+			addQueryParameter("page", page.toString())
+		}.build()
+		val json = webClient.httpGet(url).parseJson()
+		return json.optJSONArray("series")?.mapJSONNotNull { parseSeries(it) }.orEmpty()
 	}
 
-	private fun parseMangaFromJson(json: JSONObject): MangaCache {
-		val slug = json.getString("slug")
+	private fun parseSeries(json: JSONObject): Manga? {
+		val slug = json.getStringOrNull("slug")?.trim()?.nullIfEmpty() ?: return null
 		val url = "/manga/$slug"
-
-		val cover = json.getStringOrNull("cover")
-			?.takeIf { it.isNotBlank() && it != "null" }
-			?.let { optimizedImageUrl(it, COVER_WIDTH) }
-
-		val nsfw = json.optBoolean("isAdult", false) || json.optBoolean("isExplicit", false)
-
-		val ratingValue = json.optDouble("rating", -1.0)
-		val rating = if (ratingValue > 0) (ratingValue / 5.0).toFloat().coerceIn(0f, 1f) else RATING_UNKNOWN
-
-		val manga = Manga(
+		val tags = parseGenreNames(json.optJSONArray("genres"))
+		val rating = json.optDouble("rating", Double.NaN)
+		val hasRating = json.optInt("rating_count", 0) > 0 && !rating.isNaN()
+		return Manga(
 			id = generateUid(url),
-			title = json.getStringOrNull("title") ?: slug,
+			title = json.getStringOrNull("title")?.trim()?.nullIfEmpty() ?: slug,
 			altTitles = emptySet(),
 			url = url,
 			publicUrl = url.toAbsoluteUrl(domain),
-			rating = rating,
-			contentRating = if (nsfw) ContentRating.ADULT else ContentRating.SAFE,
-			coverUrl = cover,
-			tags = parseGenres(json),
+			rating = if (hasRating) (rating / 5.0).toFloat().coerceIn(0f, 1f) else RATING_UNKNOWN,
+			contentRating = if (tags.any { it.key in SUGGESTIVE_GENRES }) {
+				ContentRating.SUGGESTIVE
+			} else {
+				ContentRating.SAFE
+			},
+			coverUrl = json.getStringOrNull("cover_url")?.trim()?.nullIfEmpty()
+				?.let { optimizedImageUrl(it, COVER_WIDTH) },
+			tags = tags,
 			state = parseStatus(json.getStringOrNull("status")),
 			authors = emptySet(),
-			// The list payload carries a short (truncated) synopsis as "desc";
-			// getDetails later replaces it with the full text.
-			description = (json.getStringOrNull("desc") ?: json.getStringOrNull("description"))
-				?.takeIf { it.isNotBlank() && it != "null" },
 			source = source,
-		)
-
-		val type = when (json.optString("type").lowercase(sourceLocale)) {
-			"manhwa", "webtoon" -> ContentType.MANHWA
-			"manhua" -> ContentType.MANHUA
-			else -> ContentType.MANGA
-		}
-		return MangaCache(
-			manga = manga,
-			type = type,
-			// No per-title view count in the new payload; use the rating count as a
-			// popularity proxy, and the relative "lastRel" ("il y a 2 j") as recency.
-			views = json.optInt("ratingCount", 0),
-			latestChapterDate = relativeDateToTimestamp(json.getStringOrNull("lastRel")),
 		)
 	}
 
 	override suspend fun getDetails(manga: Manga): Manga {
-		val slug = manga.url.substringAfterLast("/manga/").substringBefore("/")
+		val slug = manga.url.substringAfterLast("/manga/").substringBefore("/").substringBefore("?")
 		val doc = webClient.httpGet(manga.url.toAbsoluteUrl(domain)).parseHtml()
-		val blob = decodePayload(doc)
-		val objects = extractMangaObjects(blob)
-		// The ComicSeries JSON-LD is the stable source for the redesigned detail page:
-		// it carries the synopsis, genres, authors and a complete chapter list.
-		val ld = parseComicSeriesLd(doc)
+		val ld = parseLdObjects(doc)
+		// The ComicSeries JSON-LD carries the synopsis, genres and authors.
+		val series = ld.firstOrNull { it.optString("@type").equals("ComicSeries", ignoreCase = true) }
 
-		// Pick the object matching this slug, else the one carrying the most chapters.
-		// The redesigned page no longer embeds this object, so it is often null.
-		val detail = objects.firstOrNull { it.optString("slug") == slug }
-			?: objects.maxByOrNull { it.optJSONArray("chapters")?.length() ?: 0 }
+		// The type and status badges sit right before the title.
+		val badges = doc.selectFirst("h1")?.previousElementSibling()?.select("span")
+			?.map { it.text().trim() }.orEmpty()
 
-		// Chapters: the RSC payload carries the complete list, split over several
-		// "chapters":[..] arrays (the full one replaces the latest entries with "$.." string
-		// back-references to a short "latest" array), so merge every array. The JSON-LD
-		// hasPart list only holds the 10 most recent chapters: use it as a last resort.
-		val chapters = parseChapters(collectChapterObjects(blob), slug).ifEmpty {
-			parseChaptersFromLd(ld, slug, collectExcludedChapterNumbers(blob))
+		val altTitles = when (val alt = series?.opt("alternateName")) {
+			is JSONArray -> (0 until alt.length()).mapNotNull { alt.optString(it).trim().nullIfEmpty() }
+			is String -> listOfNotNull(alt.trim().nullIfEmpty())
+			else -> emptyList()
 		}
 
-		// Synopsis: read from the JSON-LD first (the full manga object is no longer
-		// embedded), then the RSC object, then the value carried over from the list.
-		val ldDescription = ld?.getStringOrNull("description")?.trim()
-			?.takeIf { it.isNotEmpty() && it != "null" }
-
-		val enriched = detail?.let { json ->
-			val cover = json.getStringOrNull("cover")?.takeIf { it.isNotBlank() && it != "null" }
-				?.let { optimizedImageUrl(it, COVER_WIDTH) }
-			manga.copy(
-				coverUrl = cover ?: manga.coverUrl,
-				description = ldDescription
-					?: json.getStringOrNull("description")?.takeIf { it.isNotBlank() && it != "null" }
-					?: manga.description,
-				tags = parseGenres(json).ifEmpty { parseLdGenres(ld).ifEmpty { manga.tags } },
-				state = parseStatus(json.getStringOrNull("status")) ?: manga.state,
-				authors = buildSet {
-					addAll(splitNames(json.getStringOrNull("author")))
-					addAll(splitNames(json.getStringOrNull("artist")))
-				}.ifEmpty { parseLdAuthors(ld).ifEmpty { manga.authors } },
-			)
-		} ?: manga.copy(
-			description = ldDescription ?: manga.description,
-			tags = parseLdGenres(ld).ifEmpty { manga.tags },
-			authors = parseLdAuthors(ld).ifEmpty { manga.authors },
+		return manga.copy(
+			title = series?.getStringOrNull("name")?.trim()?.nullIfEmpty() ?: manga.title,
+			altTitles = manga.altTitles + altTitles,
+			description = series?.getStringOrNull("description")?.trim()?.nullIfEmpty() ?: manga.description,
+			tags = parseGenreNames(series?.optJSONArray("genre")).ifEmpty { manga.tags },
+			authors = parseLdAuthors(series).ifEmpty { manga.authors },
+			state = badges.firstNotNullOfOrNull { parseStatus(it) } ?: manga.state,
+			coverUrl = manga.coverUrl ?: series?.getStringOrNull("image")?.let { optimizedImageUrl(it, COVER_WIDTH) },
+			chapters = parseChapters(decodePayload(doc), slug, ld),
 		)
-
-		return enriched.copy(chapters = chapters)
 	}
 
-	/** Returns the `ComicSeries` JSON-LD object embedded in the detail page, if present. */
-	private fun parseComicSeriesLd(doc: Document): JSONObject? {
-		for (script in doc.select("script")) {
-			if (!script.attr("type").equals("application/ld+json", ignoreCase = true)) continue
+	private fun parseLdObjects(doc: Document): List<JSONObject> {
+		val result = ArrayList<JSONObject>()
+		for (script in doc.select("script[type=application/ld+json]")) {
 			val raw = script.data().trim()
-			if (raw.isEmpty() || !raw.startsWith("{")) continue
+			if (!raw.startsWith("{")) continue
 			try {
-				val json = JSONObject(raw)
-				if (json.optString("@type").equals("ComicSeries", ignoreCase = true)) return json
+				result.add(JSONObject(raw))
 			} catch (_: Exception) {
-				// ignore non-object / malformed JSON-LD blocks
+				// ignore malformed JSON-LD blocks
 			}
 		}
-		return null
-	}
-
-	private fun parseLdGenres(ld: JSONObject?): Set<MangaTag> {
-		val arr = ld?.optJSONArray("genre") ?: return emptySet()
-		val out = LinkedHashSet<MangaTag>()
-		for (i in 0 until arr.length()) {
-			val name = arr.optString(i).trim()
-			if (name.isNotEmpty() && name != "null") {
-				out.add(MangaTag(key = name.lowercase(sourceLocale), title = name, source = source))
-			}
-		}
-		return out
+		return result
 	}
 
 	private fun parseLdAuthors(ld: JSONObject?): Set<String> {
@@ -271,170 +217,138 @@ internal class RimuScans(context: MangaLoaderContext) :
 	}
 
 	/**
-	 * Builds the chapter list from the ComicSeries JSON-LD `hasPart` array. The chapter
-	 * number is taken from the reader URL (handles decimals), and any number flagged as
-	 * premium/unpublished in the RSC payload is skipped.
+	 * Builds the full chapter list, oldest first.
+	 *
+	 * The largest `chapters` array of the Next.js flight payload is the complete list (premium
+	 * chapters included), but React deduplicates its newest entries into back-references such as
+	 * `$2b:props:children:3:props:chapters:0`, pointing into the "latest chapters" component;
+	 * those are resolved here. The JSON-LD chapter lists (an `ItemList` of every free chapter and
+	 * the ComicSeries `hasPart`, capped to the 10 newest) then fill in anything still missing.
+	 * Premium and unpublished chapters cannot be read and are skipped.
 	 */
-	private fun parseChaptersFromLd(ld: JSONObject?, slug: String, exclude: Set<String>): List<MangaChapter> {
-		val hasPart = ld?.optJSONArray("hasPart") ?: return emptyList()
-		val result = ArrayList<MangaChapter>(hasPart.length())
-		val seen = HashSet<String>()
-		for (i in 0 until hasPart.length()) {
-			val ch = hasPart.optJSONObject(i) ?: continue
-			if (!ch.optString("@type").equals("Chapter", ignoreCase = true)) continue
-			val url = ch.getStringOrNull("url")?.trim().orEmpty()
-			val numberKey = url.substringAfterLast('/').trim()
-			if (numberKey.isEmpty() || !seen.add(numberKey) || exclude.contains(numberKey)) continue
-			val number = numberKey.toFloatOrNull() ?: continue
+	private fun parseChapters(blob: String, slug: String, ld: List<JSONObject>): List<MangaChapter> {
+		val chapters = LinkedHashMap<String, MangaChapter>()
+		val locked = HashSet<String>()
+		val flight = FlightPayload(blob)
+
+		val array = flight.arrays("chapters").maxByOrNull { it.length() }
+		for (i in 0 until (array?.length() ?: 0)) {
+			val json = when (val item = array?.opt(i)) {
+				is JSONObject -> item
+				is String -> flight.resolve(item) as? JSONObject
+				else -> null
+			} ?: continue
+			val number = json.optDouble("number", -1.0).toFloat()
 			if (number < 0f) continue
-
-			val chapterUrl = "/read/$slug/$numberKey"
-			val rawName = ch.getStringOrNull("name")?.substringAfterLast(" - ")?.trim()
-				?.takeIf { it.isNotEmpty() && it != "null" }
-			val title = when {
-				rawName == null -> "Chapitre $numberKey"
-				rawName.startsWith("Chapitre", ignoreCase = true) -> rawName
-				else -> "Chapitre $numberKey - $rawName"
-			}
-
-			result.add(
-				MangaChapter(
-					id = generateUid(chapterUrl),
-					title = title,
-					number = number,
-					volume = 0,
-					url = chapterUrl,
-					uploadDate = parseDate(ch.getStringOrNull("datePublished")),
-					source = source,
-					scanlator = null,
-					branch = null,
-				),
-			)
-		}
-		return result.sortedBy { it.number }
-	}
-
-	/** Collects chapter numbers flagged premium/unpublished anywhere in the RSC payload. */
-	private fun collectExcludedChapterNumbers(blob: String): Set<String> {
-		val excluded = HashSet<String>()
-		val marker = "\"chapters\":["
-		var idx = 0
-		while (true) {
-			val at = blob.indexOf(marker, idx)
-			if (at == -1) break
-			val arrStart = at + marker.length - 1 // position of '['
-			val arrStr = extractJsonArrayString(blob, arrStart)
-			if (arrStr == null) {
-				idx = at + marker.length
+			val numberKey = formatChapterNumber(number)
+			val status = json.getStringOrNull("status")
+			if (json.optString("type").equals("PREMIUM", ignoreCase = true) ||
+				(status != null && !status.equals("PUBLISHED", ignoreCase = true))
+			) {
+				locked.add(numberKey)
 				continue
 			}
-			try {
-				val arr = JSONArray(arrStr)
-				for (i in 0 until arr.length()) {
-					val c = arr.optJSONObject(i) ?: continue
-					val premium = c.optString("type").equals("PREMIUM", ignoreCase = true)
-					val status = c.getStringOrNull("status")
-					val unpublished = status != null && !status.equals("PUBLISHED", ignoreCase = true)
-					if (premium || unpublished) {
-						val number = c.optDouble("number", -1.0).toFloat()
-						if (number >= 0f) excluded.add(formatChapterNumber(number))
-					}
-				}
-			} catch (_: Exception) {
-				// ignore malformed
-			}
-			idx = arrStart + arrStr.length
-		}
-		return excluded
-	}
-
-	private fun parseChapters(chaptersArray: JSONArray, slug: String): List<MangaChapter> {
-		val result = ArrayList<MangaChapter>(chaptersArray.length())
-		for (i in 0 until chaptersArray.length()) {
-			val chapterJson = chaptersArray.optJSONObject(i) ?: continue
-			// Skip locked/premium chapters that cannot be read.
-			if (chapterJson.optString("type").equals("PREMIUM", ignoreCase = true)) continue
-			val status = chapterJson.getStringOrNull("status")
-			if (status != null && !status.equals("PUBLISHED", ignoreCase = true)) continue
-
-			val number = chapterJson.optDouble("number", -1.0).toFloat()
-			if (number < 0f) continue
-
-			val numberKey = formatChapterNumber(number)
-			val chapterUrl = "/read/$slug/$numberKey"
-			val rawTitle = chapterJson.getStringOrNull("title")?.takeIf { it.isNotBlank() && it != "null" }
-			val title = when {
-				rawTitle == null -> "Chapitre $numberKey"
-				rawTitle.startsWith("Chapitre", ignoreCase = true) -> rawTitle
-				else -> "Chapitre $numberKey - $rawTitle"
-			}
-
-			result.add(
-				MangaChapter(
-					id = generateUid(chapterUrl),
-					title = title,
-					number = number,
-					volume = 0,
-					url = chapterUrl,
-					uploadDate = parseDate(chapterJson.getStringOrNull("releaseDate")),
-					source = source,
-					scanlator = null,
-					branch = null,
-				),
+			if (numberKey in chapters) continue
+			chapters[numberKey] = buildChapter(
+				slug = slug,
+				numberKey = numberKey,
+				number = number,
+				rawTitle = json.getStringOrNull("title"),
+				date = json.getStringOrNull("releaseDate"),
 			)
 		}
-		return result.sortedBy { it.number }
+
+		for (obj in ld) {
+			val items = when {
+				obj.optString("@type").equals("ComicSeries", ignoreCase = true) -> obj.optJSONArray("hasPart")
+				obj.optString("@type").equals("ItemList", ignoreCase = true) -> obj.optJSONArray("itemListElement")
+				else -> null
+			} ?: continue
+			for (i in 0 until items.length()) {
+				val item = items.optJSONObject(i) ?: continue
+				val url = item.getStringOrNull("url")?.trim() ?: continue
+				if (!url.contains("/read/$slug/")) continue
+				val numberKey = url.substringAfterLast('/').trim()
+				val number = numberKey.toFloatOrNull() ?: continue
+				if (number < 0f || numberKey in locked || numberKey in chapters) continue
+				chapters[numberKey] = buildChapter(
+					slug = slug,
+					numberKey = numberKey,
+					number = number,
+					rawTitle = item.getStringOrNull("name")?.substringAfterLast(" - "),
+					date = item.getStringOrNull("datePublished"),
+				)
+			}
+		}
+		return chapters.values.sortedBy { it.number }
+	}
+
+	private fun buildChapter(
+		slug: String,
+		numberKey: String,
+		number: Float,
+		rawTitle: String?,
+		date: String?,
+	): MangaChapter {
+		val chapterUrl = "/read/$slug/$numberKey"
+		val name = rawTitle?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+		return MangaChapter(
+			id = generateUid(chapterUrl),
+			title = when {
+				name == null -> "Chapitre $numberKey"
+				name.startsWith("Chapitre", ignoreCase = true) -> name
+				else -> "Chapitre $numberKey - $name"
+			},
+			number = number,
+			volume = 0,
+			url = chapterUrl,
+			uploadDate = parseDate(date),
+			source = source,
+			scanlator = null,
+			branch = null,
+		)
 	}
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val doc = webClient.httpGet(chapter.url.toAbsoluteUrl(domain)).parseHtml()
 
-		// Only the first page is rendered as an <img>; the full list lives in the RSC payload
-		// as "images":[{"order":1,"url":"/uploads/mangas/{slug}/chapters/{n}/NNN.jpg?v=.."},..]
-		// on the current chapter object (the other chapters carry an empty array).
-		val fromPayload = findLargestImagesArray(decodePayload(doc))
+		// Only the first page is server-rendered as an <img>; the complete list is the `images`
+		// array of the current chapter in the Next.js flight payload:
+		// [{"order":1,"url":"/uploads/mangas/{slug}/chapters/{n}/NNN.webp?v=..."}, ...].
+		// The other chapters of the payload carry an empty array, hence the largest one.
+		val flight = FlightPayload(decodePayload(doc))
+		val images = flight.arrays("images").maxByOrNull { it.length() }
+		val fromPayload = (0 until (images?.length() ?: 0))
+			.mapNotNull { i ->
+				when (val item = images?.opt(i)) {
+					is JSONObject -> item
+					is String -> flight.resolve(item) as? JSONObject
+					else -> null
+				}
+			}
 			.sortedBy { it.optInt("order", Int.MAX_VALUE) }
-			.mapNotNull { it.getStringOrNull("url")?.trim()?.takeIf(String::isNotEmpty) }
+			.mapNotNull { it.getStringOrNull("url")?.trim()?.nullIfEmpty() }
 
+		// Fallback: the <img src="/uploads/mangas/{slug}/chapters/{n}/NNN.webp?v=..."> tags.
+		// The credits page lives under /uploads/credits/ and is excluded by the selector.
 		val sources = fromPayload.ifEmpty {
 			doc.select("img[src*=/uploads/mangas/][src*=/chapters/]")
-				.mapNotNull { it.attr("src").trim().takeIf(String::isNotEmpty) }
+				.mapNotNull { it.attr("src").trim().nullIfEmpty() }
 		}
 
 		// Pages are served through the Next.js image optimizer so they arrive as WebP: this
 		// dodges buggy hardware JPEG decoders (e.g. MediaTek libjpeg-alpha) and cuts bandwidth.
-		return sources.distinct().map { src ->
-			val optimized = optimizedImageUrl(src, PAGE_WIDTH)
-			MangaPage(
-				id = generateUid(optimized),
-				url = optimized,
-				preview = null,
-				source = chapter.source,
-			)
-		}
-	}
-
-	private fun findLargestImagesArray(blob: String): List<JSONObject> {
-		val marker = "\"images\":["
-		var best: List<JSONObject> = emptyList()
-		var idx = 0
-		while (true) {
-			val at = blob.indexOf(marker, idx)
-			if (at == -1) break
-			val arrStart = at + marker.length - 1
-			idx = at + marker.length
-			val arrStr = extractJsonArrayString(blob, arrStart) ?: continue
-			idx = arrStart + arrStr.length
-			if (arrStr.length <= 2) continue
-			try {
-				val arr = JSONArray(arrStr)
-				val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
-				if (items.size > best.size) best = items
-			} catch (_: Exception) {
-				// ignore malformed
+		return sources
+			.distinct()
+			.map { src ->
+				val optimized = optimizedImageUrl(src, PAGE_WIDTH)
+				MangaPage(
+					id = generateUid(optimized),
+					url = optimized,
+					preview = null,
+					source = chapter.source,
+				)
 			}
-		}
-		return best
 	}
 
 	/**
@@ -456,76 +370,17 @@ internal class RimuScans(context: MangaLoaderContext) :
 
 	// --- helpers ---
 
-	/**
-	 * The full catalogue is embedded in the homepage Next.js payload as a map keyed by
-	 * slug: `"series":{ "<slug>":{ "slug":.., "title":.., "cover":.., "genres":[..],
-	 * "status":.., "type":.., "desc":.., "rating":.., "ratingCount":.., "lastRel":.. }, .. }`.
-	 * Returns every series object.
-	 */
-	private fun extractSeriesList(blob: String): List<JSONObject> {
-		val marker = "\"series\":{"
-		val at = blob.indexOf(marker)
-		if (at == -1) return emptyList()
-		val objStart = at + marker.length - 1 // position of '{'
-		val objStr = extractJsonObjectString(blob, objStart) ?: return emptyList()
-		return try {
-			val map = JSONObject(objStr)
-			val result = ArrayList<JSONObject>(map.length())
-			val keys = map.keys()
-			while (keys.hasNext()) {
-				val entry = map.optJSONObject(keys.next()) ?: continue
-				if (entry.has("slug")) result.add(entry)
-			}
-			result
-		} catch (_: Exception) {
-			emptyList()
-		}
-	}
-
-	/**
-	 * Converts a French relative time such as "il y a 2 j" / "il y a 3 h" / "il y a 1 mois"
-	 * into an approximate absolute timestamp, used only to order the list by recency.
-	 */
-	private fun relativeDateToTimestamp(text: String?): Long {
-		if (text.isNullOrBlank()) return 0L
-		val match = Regex("""(\d+)\s*([A-Za-zÀ-ÿ]+)""").find(text) ?: return 0L
-		val n = match.groupValues[1].toLongOrNull() ?: return 0L
-		val unit = match.groupValues[2].lowercase(sourceLocale)
-		val unitMs = when {
-			unit.startsWith("min") -> 60_000L
-			unit.startsWith("h") -> 3_600_000L
-			unit.startsWith("j") -> 86_400_000L
-			unit.startsWith("sem") -> 7L * 86_400_000L
-			unit.startsWith("mo") -> 30L * 86_400_000L
-			unit.startsWith("an") -> 365L * 86_400_000L
-			else -> return 0L
-		}
-		return System.currentTimeMillis() - n * unitMs
-	}
-
-	private fun parseGenres(json: JSONObject): Set<MangaTag> {
-		val arr = json.optJSONArray("genres") ?: json.optJSONArray("categories") ?: return emptySet()
+	private fun parseGenreNames(arr: JSONArray?): Set<MangaTag> {
+		if (arr == null) return emptySet()
 		val out = LinkedHashSet<MangaTag>()
 		for (i in 0 until arr.length()) {
-			val name = when (val item = arr.opt(i)) {
-				is String -> item
-				is JSONObject -> item.getStringOrNull("name") ?: item.getStringOrNull("title")
-				else -> null
-			}?.trim()
-			if (!name.isNullOrEmpty() && name != "null") {
-				out.add(MangaTag(key = name.lowercase(sourceLocale), title = name, source = source))
+			val name = arr.optString(i)
+			if (name.isNotBlank() && name != "null") {
+				// The key is the exact genre name: the catalogue API filters on it case-sensitively.
+				out.add(MangaTag(key = name, title = name.trim(), source = source))
 			}
 		}
 		return out
-	}
-
-	private fun splitNames(value: String?): Set<String> {
-		return value?.takeIf { it.isNotBlank() && it != "null" }
-			?.split(',', '&')
-			?.map(String::trim)
-			?.filter { it.isNotEmpty() && it != "null" }
-			?.toSet()
-			.orEmpty()
 	}
 
 	private fun formatChapterNumber(number: Float): String {
@@ -545,73 +400,6 @@ internal class RimuScans(context: MangaLoaderContext) :
 	private fun parseDate(dateString: String?): Long {
 		if (dateString.isNullOrBlank()) return 0L
 		return isoDateFormat.parseSafe(dateString.trim())
-	}
-
-	/**
-	 * Decodes the Next.js RSC payload and returns every embedded manga object
-	 * (each is a self-contained `{"id":..,"slug":..,..,"chapters":[..]}` JSON object).
-	 */
-	private fun extractMangaObjects(blob: String): List<JSONObject> {
-		val result = ArrayList<JSONObject>()
-		val seen = HashSet<String>()
-		val marker = "{\"id\":\""
-		var searchIdx = 0
-		while (true) {
-			val start = blob.indexOf(marker, searchIdx)
-			if (start == -1) break
-			val objStr = extractJsonObjectString(blob, start)
-			if (objStr == null) {
-				searchIdx = start + marker.length
-				continue
-			}
-			// Only manga objects carry a slug; chapter objects (also `{"id":..}`) do not.
-			if (objStr.contains("\"slug\"")) {
-				try {
-					val obj = JSONObject(objStr)
-					val slug = obj.optString("slug")
-					if (slug.isNotEmpty() && seen.add(slug)) {
-						result.add(obj)
-					}
-					// Skip past the whole manga object (with its nested chapters).
-					searchIdx = start + objStr.length
-					continue
-				} catch (_: Exception) {
-					// fall through
-				}
-			}
-			searchIdx = start + marker.length
-		}
-		return result
-	}
-
-	/** Merges the chapter objects of every `"chapters":[...]` array of the decoded payload. */
-	private fun collectChapterObjects(blob: String): JSONArray {
-		val marker = "\"chapters\":["
-		val result = JSONArray()
-		val seen = HashSet<String>()
-		var searchIdx = 0
-		while (true) {
-			val at = blob.indexOf(marker, searchIdx)
-			if (at == -1) break
-			val arrStart = at + marker.length - 1 // position of '['
-			searchIdx = at + marker.length
-			val arrStr = extractJsonArrayString(blob, arrStart) ?: continue
-			searchIdx = arrStart + arrStr.length
-			try {
-				val arr = JSONArray(arrStr)
-				for (i in 0 until arr.length()) {
-					// String entries are RSC back-references to objects of another array.
-					val obj = arr.optJSONObject(i) ?: continue
-					if (!obj.has("number")) continue
-					if (seen.add(obj.optString("id").ifEmpty { obj.get("number").toString() })) {
-						result.put(obj)
-					}
-				}
-			} catch (_: Exception) {
-				// ignore malformed
-			}
-		}
-		return result
 	}
 
 	private fun decodePayload(doc: Document): String {
@@ -661,43 +449,115 @@ internal class RimuScans(context: MangaLoaderContext) :
 		return sb.toString()
 	}
 
-	private fun extractJsonObjectString(data: String, startIndex: Int): String? {
-		if (startIndex < 0 || startIndex >= data.length || data[startIndex] != '{') return null
-		var braceBalance = 1
-		var inString = false
-		var i = startIndex + 1
-		while (i < data.length) {
-			when (data[i]) {
-				'\\' -> if (inString) i++
-				'"' -> inString = !inString
-				'{' -> if (!inString) braceBalance++
-				'}' -> if (!inString) {
-					braceBalance--
-					if (braceBalance == 0) return data.substring(startIndex, i + 1)
-				}
-			}
-			i++
-		}
-		return null
-	}
+	/** Decoded React Flight (Next.js RSC) payload: newline-separated `<hex id>:<json>` rows. */
+	private class FlightPayload(private val blob: String) {
 
-	private fun extractJsonArrayString(data: String, startIndex: Int): String? {
-		if (startIndex < 0 || startIndex >= data.length || data[startIndex] != '[') return null
-		var balance = 1
-		var inString = false
-		var i = startIndex + 1
-		while (i < data.length) {
-			when (data[i]) {
-				'\\' -> if (inString) i++
-				'"' -> inString = !inString
-				'[' -> if (!inString) balance++
-				']' -> if (!inString) {
-					balance--
-					if (balance == 0) return data.substring(startIndex, i + 1)
+		private val rows = HashMap<String, Any?>()
+
+		/** Every `"<key>":[...]` array in the payload. */
+		fun arrays(key: String): List<JSONArray> {
+			val result = ArrayList<JSONArray>()
+			val marker = "\"$key\":["
+			var idx = 0
+			while (true) {
+				val at = blob.indexOf(marker, idx)
+				if (at == -1) break
+				val arrStart = at + marker.length - 1 // position of '['
+				val arrStr = extractJsonString(blob, arrStart, '[', ']')
+				if (arrStr == null) {
+					idx = at + marker.length
+					continue
 				}
+				try {
+					result.add(JSONArray(arrStr))
+				} catch (_: Exception) {
+					// ignore malformed
+				}
+				idx = arrStart + arrStr.length
 			}
-			i++
+			return result
 		}
-		return null
+
+		/**
+		 * Resolves a back-reference like `$2b:props:children:3:props:chapters:0`: row `2b`, then
+		 * the path, where `type`/`key`/`props` of an element tuple `["$", type, key, props]` are
+		 * its slots 1, 2 and 3. Returns null for anything that is not a row reference.
+		 */
+		fun resolve(ref: String, depth: Int = 0): Any? {
+			if (depth > 8 || ref.length < 2 || ref[0] != '$' || Character.digit(ref[1], 16) == -1) {
+				return null
+			}
+			val path = ref.substring(1).split(':')
+			var current: Any? = row(path.first())
+			for (segment in path.drop(1)) {
+				val node = if (current is String) resolve(current, depth + 1) else current
+				current = when (node) {
+					is JSONArray -> {
+						val slot = if (node.optString(0) == "$") {
+							when (segment) {
+								"type" -> 1
+								"key" -> 2
+								"props" -> 3
+								else -> segment.toIntOrNull()
+							}
+						} else {
+							segment.toIntOrNull()
+						}
+						slot?.let { node.opt(it) }
+					}
+
+					is JSONObject -> node.opt(segment)
+					else -> null
+				} ?: return null
+			}
+			val value = current
+			return if (value is String) resolve(value, depth + 1) ?: value else value
+		}
+
+		private fun row(id: String): Any? {
+			if (id !in rows) {
+				rows[id] = parseRow(id)
+			}
+			return rows[id]
+		}
+
+		private fun parseRow(id: String): Any? {
+			val prefix = "$id:"
+			val start = if (blob.startsWith(prefix)) {
+				0
+			} else {
+				blob.indexOf("\n$prefix").takeIf { it != -1 }?.plus(1) ?: return null
+			}
+			val valueStart = start + prefix.length
+			return try {
+				when (blob.getOrNull(valueStart)) {
+					'[' -> extractJsonString(blob, valueStart, '[', ']')?.let(::JSONArray)
+					'{' -> extractJsonString(blob, valueStart, '{', '}')?.let(::JSONObject)
+					else -> null
+				}
+			} catch (_: Exception) {
+				null
+			}
+		}
+
+		private fun extractJsonString(data: String, startIndex: Int, open: Char, close: Char): String? {
+			if (startIndex < 0 || startIndex >= data.length || data[startIndex] != open) return null
+			var balance = 1
+			var inString = false
+			var i = startIndex + 1
+			while (i < data.length) {
+				when (data[i]) {
+					'\\' -> if (inString) i++
+					'"' -> inString = !inString
+					open -> if (!inString) balance++
+					close -> if (!inString) {
+						balance--
+						if (balance == 0) return data.substring(startIndex, i + 1)
+					}
+				}
+				i++
+			}
+			return null
+		}
 	}
 }
